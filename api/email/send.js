@@ -69,11 +69,21 @@ const sendEmailWithConfig = async (to, subject, html, attachments = [], smtpConf
     const transporter = nodemailer.createTransport({
       host: config.SMTP_HOST,
       port: parseInt(config.SMTP_PORT, 10),
-      secure: config.SMTP_SECURE === 'true',
+      secure: config.SMTP_SECURE === 'true' || config.SMTP_SECURE === true,
       auth: {
         user: config.SMTP_USER,
         pass: config.SMTP_PASS,
       },
+      // Additional options for better compatibility
+      tls: {
+        rejectUnauthorized: false, // Allow self-signed certificates
+        ciphers: 'SSLv3'
+      },
+      connectionTimeout: 60000, // 60 seconds
+      greetingTimeout: 30000, // 30 seconds
+      socketTimeout: 60000, // 60 seconds
+      debug: true, // Enable debug for troubleshooting
+      logger: true
     });
 
     const info = await transporter.sendMail({
