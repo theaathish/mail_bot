@@ -1,7 +1,6 @@
 const express = require('express');
-const { sendEmail } = require('../config/email.config');
+const nodemailer = require('nodemailer');
 const { authenticateApiKey } = require('../middleware/auth.middleware');
-const { validateEmailRequest, validate } = require('../middleware/validation.middleware');
 const { logger } = require('../utils/logger');
 
 const router = express.Router();
@@ -9,41 +8,138 @@ const router = express.Router();
 // Apply authentication to all email routes
 router.use(authenticateApiKey);
 
-// Send email endpoint
-router.post('/send', validateEmailRequest, validate, async (req, res) => {
+// Updated validation for SMTP config
+const validateEmailWithSMTP = (req, res, next) => {
+  const { to, subject, html, text, smtpConfig } = req.body;
+  
+  if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Valid email is required'
+    });
+  }
+  
+  if (!subject || subject.length === 0 || subject.length > 255) {
+    return res.status(400).json({
+      success: false,
+      message: 'Subject is required and must be less than 255 characters'
+    });
+  }
+  
+  if (!html && !text) {
+    return res.status(400).json({
+      success: false,
+      message: 'Either html or text content is required'
+    });
+  }
+
+  // Validate SMTP config if provided
+  if (smtpConfig) {
+    const required = ['SMTP_HOST', 'SMTP_USER', 'SMTP_PASS'];
+    for (const field of required) {
+      if (!smtpConfig[field]) {
+        return res.status(400).json({
+          success: false,
+          message: `SMTP config missing required field: ${field}`
+        });
+      }
+    }
+  }
+  
+  next();
+};
+
+const sendEmailWithConfig = async (to, subject, html, attachments = [], smtpConfig = null) => {
   try {
-    const { to, subject, html, text, attachments } = req.body;
+    // Use provided SMTP config or fall back to environment variables
+    const config = smtpConfig || {
+      SMTP_HOST: process.env.SMTP_HOST || 'smtp.gmail.com',
+      SMTP_PORT: process.env.SMTP_PORT || '587',
+      SMTP_SECURE: process.env.SMTP_SECURE === 'true',
+      SMTP_USER: process.env.SMTP_USER || '',
+      SMTP_PASS: process.env.SMTP_PASS || '',
+      FROM_NAME: process.env.FROM_NAME || 'Company No-Reply'
+    };
+
+    logger.info('Creating SMTP transporter', {
+      host: config.SMTP_HOST,
+      port: config.SMTP_PORT,
+      secure: config.SMTP_SECURE,
+      user: config.SMTP_USER ? config.SMTP_USER.substring(0, 5) + '...' : 'none'
+    });
+
+    const transporter = nodemailer.createTransport({
+      host: config.SMTP_HOST,
+      port: parseInt(config.SMTP_PORT, 10),
+      secure: config.SMTP_SECURE === 'true',
+      auth: {
+        user: config.SMTP_USER,
+        pass: config.SMTP_PASS,
+      },
+    });
+
+    const info = await transporter.sendMail({
+      from: `"${config.FROM_NAME}" <${config.SMTP_USER}>`,
+      to,
+      subject,
+      html,
+      attachments,
+    });
+
+    return {
+      success: true,
+      messageId: info.messageId,
+      status: 'sent',
+      usedConfig: {
+        SMTP_HOST: config.SMTP_HOST,
+        SMTP_PORT: config.SMTP_PORT,
+        SMTP_SECURE: config.SMTP_SECURE,
+        SMTP_USER: config.SMTP_USER,
+        FROM_NAME: config.FROM_NAME
+      }
+    };
+  } catch (error) {
+    logger.error('Error sending email:', error);
+    throw new Error('Failed to send email: ' + error.message);
+  }
+};
+
+// Send email endpoint
+router.post('/send', validateEmailWithSMTP, async (req, res) => {
+  try {
+    const { to, subject, html, text, attachments, smtpConfig } = req.body;
     
     logger.info('Email send request', {
-      to: Array.isArray(to) ? to.join(', ') : to,
+      to,
       subject,
       hasAttachments: attachments && attachments.length > 0,
-      ip: req.ip
+      hasCustomSMTP: !!smtpConfig
     });
 
     // Convert text to HTML if no HTML provided
     const emailHtml = html || (text ? `<p>${text.replace(/\n/g, '<br>')}</p>` : '');
 
-    const result = await sendEmail(to, subject, emailHtml, attachments);
+    const result = await sendEmailWithConfig(to, subject, emailHtml, attachments, smtpConfig);
     
     logger.info('Email sent successfully', {
       messageId: result.messageId,
-      to: Array.isArray(to) ? to.join(', ') : to,
+      to,
       subject
     });
 
     res.status(200).json({
       success: true,
       message: 'Email sent successfully',
-      messageId: result.messageId
+      messageId: result.messageId,
+      config: result.usedConfig,
+      timestamp: new Date().toISOString()
     });
 
   } catch (error) {
     logger.error('Failed to send email', {
       error: error.message,
       to: req.body.to,
-      subject: req.body.subject,
-      ip: req.ip
+      subject: req.body.subject
     });
 
     res.status(500).json({
@@ -55,9 +151,9 @@ router.post('/send', validateEmailRequest, validate, async (req, res) => {
 });
 
 // Bulk email endpoint
-router.post('/send-bulk', validateEmailRequest, validate, async (req, res) => {
+router.post('/send-bulk', validateEmailWithSMTP, async (req, res) => {
   try {
-    const { recipients, subject, html, text, attachments } = req.body;
+    const { recipients, subject, html, text, attachments, smtpConfig } = req.body;
     
     if (!Array.isArray(recipients) || recipients.length === 0) {
       return res.status(400).json({
@@ -70,7 +166,7 @@ router.post('/send-bulk', validateEmailRequest, validate, async (req, res) => {
       recipientCount: recipients.length,
       subject,
       hasAttachments: attachments && attachments.length > 0,
-      ip: req.ip
+      hasCustomSMTP: !!smtpConfig
     });
 
     const emailHtml = html || (text ? `<p>${text.replace(/\n/g, '<br>')}</p>` : '');
@@ -80,7 +176,7 @@ router.post('/send-bulk', validateEmailRequest, validate, async (req, res) => {
     // Send emails sequentially to avoid overwhelming SMTP server
     for (const recipient of recipients) {
       try {
-        const result = await sendEmail(recipient, subject, emailHtml, attachments);
+        const result = await sendEmailWithConfig(recipient, subject, emailHtml, attachments, smtpConfig);
         results.push({
           to: recipient,
           success: true,
@@ -115,8 +211,7 @@ router.post('/send-bulk', validateEmailRequest, validate, async (req, res) => {
     logger.error('Bulk email failed', {
       error: error.message,
       recipientCount: req.body.recipients?.length || 0,
-      subject: req.body.subject,
-      ip: req.ip
+      subject: req.body.subject
     });
 
     res.status(500).json({
@@ -135,9 +230,14 @@ router.get('/status', (req, res) => {
     status: 'operational',
     timestamp: new Date().toISOString(),
     smtp: {
-      host: process.env.SMTP_HOST,
-      port: process.env.SMTP_PORT,
+      host: process.env.SMTP_HOST || 'smtp.gmail.com',
+      port: process.env.SMTP_PORT || '587',
       secure: process.env.SMTP_SECURE === 'true'
+    },
+    features: {
+      customSMTP: true,
+      bulkEmail: true,
+      attachments: true
     }
   });
 });
